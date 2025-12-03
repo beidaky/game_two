@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Gesture Snake</title>
+    <!-- Tailwind CSS for UI -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- MediaPipe Dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background-color: #111; }
+        #canvas-container { position: relative; width: 100vw; height: 100vh; }
+        /* The raw video is hidden, we draw it on canvas */
+        #input_video { display: none; }
+        #output_canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+        
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+    </style>
+</head>
+<body class="text-white font-sans antialiased">
+
+    <div id="canvas-container">
+        <video id="input_video"></video>
+        <canvas id="output_canvas"></canvas>
+
+        <!-- UI Overlay -->
+        <div class="absolute top-4 left-4 glass-panel rounded-xl p-4 flex flex-col gap-2 shadow-lg z-10 select-none">
+            <div class="flex items-center gap-2">
+                <span class="text-yellow-400 text-2xl font-bold">🍎 Score:</span>
+                <span id="score-display" class="text-3xl font-black text-white">0</span>
+            </div>
+            <div class="text-xs text-gray-300 opacity-80">
+                👆 Use your index finger to guide the snake
+            </div>
+        </div>
+
+        <!-- Loading / Start Screen -->
+        <div id="loading-screen" class="absolute inset-0 z-50 flex flex-col items-center justify-center bg-gray-900 bg-opacity-95 transition-opacity duration-500">
+            <div class="text-center space-y-6 max-w-md px-6">
+                <h1 class="text-5xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-green-400 to-blue-500">
+                    Gesture Snake
+                </h1>
+                <p class="text-gray-400 text-lg">
+                    Allow camera access to play.<br>
+                    Show your hand to control the snake.
+                </p>
+                <div id="loader" class="flex justify-center my-4">
+                    <div class="w-12 h-12 border-4 border-green-500 border-t-transparent rounded-full animate-spin"></div>
+                </div>
+                <button id="start-btn" class="hidden px-8 py-3 bg-green-600 hover:bg-green-500 text-white font-bold rounded-full transition transform hover:scale-105 shadow-lg shadow-green-500/30">
+                    Start Game
+                </button>
+                <p id="status-text" class="text-sm text-green-400 font-mono animate-pulse">Initializing AI Models...</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- Game Configuration ---
+        const CONFIG = {
+            snakeBaseLength: 20,
+            snakeGrowAmount: 15,
+            snakeWidth: 20,
+            segmentSpacing: 4, // Draw a circle every N points in history
+            appleRadius: 15,
+            smoothFactor: 0.15, // Lower = smoother but more lag
+            detectionThreshold: 0.5
+        };
+
+        // --- State Management ---
+        const state = {
+            score: 0,
+            isPlaying: false,
+            videoWidth: 1280,
+            videoHeight: 720,
+            snakePath: [], // Array of {x, y}
+            snakeLength: CONFIG.snakeBaseLength,
+            fingerPos: { x: 0, y: 0 }, // Current target (finger)
+            headPos: { x: 0, y: 0 },   // Current smoothed head
+            apple: { x: 0, y: 0, active: false },
+            particles: [] // Explosion effects
+        };
+
+        // --- DOM Elements ---
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const scoreDisplay = document.getElementById('score-display');
+        const loadingScreen = document.getElementById('loading-screen');
+        const statusText = document.getElementById('status-text');
+        const startBtn = document.getElementById('start-btn');
+        const loader = document.getElementById('loader');
+
+        // --- Audio Context for simple beeps (Optional, keeping it silent for simple HTML req) ---
+        // (Skipped to ensure browser compatibility without user interaction issues immediately)
+
+        // --- Game Logic Functions ---
+
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            state.videoWidth = window.innerWidth;
+            state.videoHeight = window.innerHeight;
+        }
+
+        function spawnApple() {
+            const margin = 50;
+            state.apple = {
+                x: margin + Math.random() * (state.videoWidth - margin * 2),
+                y: margin + Math.random() * (state.videoHeight - margin * 2),
+                active: true
+            };
+        }
+
+        function updateSnake() {
+            if (!state.isPlaying) return;
+
+            // 1. Smooth movement towards finger
+            const dx = state.fingerPos.x - state.headPos.x;
+            const dy = state.fingerPos.y - state.headPos.y;
+            
+            state.headPos.x += dx * CONFIG.smoothFactor;
+            state.headPos.y += dy * CONFIG.smoothFactor;
+
+            // 2. Add to history path
+            state.snakePath.unshift({ x: state.headPos.x, y: state.headPos.y });
+
+            // 3. Trim path to length
+            // We store more points than we draw to create smoothness, so multiplying length
+            const maxStoredPoints = state.snakeLength * CONFIG.segmentSpacing;
+            if (state.snakePath.length > maxStoredPoints) {
+                state.snakePath.pop();
+            }
+
+            // 4. Check Apple Collision
+            if (state.apple.active) {
+                const dist = Math.hypot(state.headPos.x - state.apple.x, state.headPos.y - state.apple.y);
+                if (dist < (CONFIG.snakeWidth / 2 + CONFIG.appleRadius)) {
+                    // Eat Apple
+                    state.score++;
+                    scoreDisplay.innerText = state.score;
+                    state.snakeLength += CONFIG.snakeGrowAmount;
+                    spawnApple();
+                    createParticles(state.apple.x, state.apple.y, '#F87171');
+                }
+            }
+        }
+
+        function createParticles(x, y, color) {
+            for (let i = 0; i < 8; i++) {
+                state.particles.push({
+                    x: x,
+                    y: y,
+                    vx: (Math.random() - 0.5) * 10,
+                    vy: (Math.random() - 0.5) * 10,
+                    life: 1.0,
+                    color: color
+                });
+            }
+        }
+
+        function updateParticles() {
+            for (let i = state.particles.length - 1; i >= 0; i--) {
+                const p = state.particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life -= 0.05;
+                if (p.life <= 0) state.particles.splice(i, 1);
+            }
+        }
+
+        function drawGame() {
+            // Draw Apple
+            if (state.apple.active) {
+                // Glow
+                canvasCtx.shadowBlur = 20;
+                canvasCtx.shadowColor = "red";
+                
+                canvasCtx.fillStyle = "#EF4444";
+                canvasCtx.beginPath();
+                canvasCtx.arc(state.apple.x, state.apple.y, CONFIG.appleRadius, 0, 2 * Math.PI);
+                canvasCtx.fill();
+                
+                // Stem
+                canvasCtx.fillStyle = "#10B981";
+                canvasCtx.fillRect(state.apple.x - 2, state.apple.y - 20, 4, 10);
+                
+                canvasCtx.shadowBlur = 0; // Reset
+            }
+
+            // Draw Snake
+            // Draw from tail to head
+            for (let i = state.snakePath.length - 1; i >= 0; i -= CONFIG.segmentSpacing) {
+                const point = state.snakePath[i];
+                const isHead = (i === 0);
+                
+                // Gradient color
+                const colorRatio = 1 - (i / state.snakePath.length);
+                const hue = 140 + (colorRatio * 40); // Green to Teal
+                
+                canvasCtx.fillStyle = `hsl(${hue}, 80%, 50%)`;
+                if (isHead) canvasCtx.fillStyle = "#FFFFFF"; // White head
+
+                canvasCtx.beginPath();
+                // Head is slightly larger
+                const size = isHead ? CONFIG.snakeWidth * 1.2 : CONFIG.snakeWidth * (0.8 + 0.2 * colorRatio);
+                canvasCtx.arc(point.x, point.y, size / 2, 0, 2 * Math.PI);
+                canvasCtx.fill();
+
+                // Eyes for the head
+                if (isHead) {
+                    canvasCtx.fillStyle = "#000";
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(point.x - 6, point.y - 4, 3, 0, 2 * Math.PI); // Left eye
+                    canvasCtx.arc(point.x + 6, point.y - 4, 3, 0, 2 * Math.PI); // Right eye
+                    canvasCtx.fill();
+                }
+            }
+
+            // Draw Particles
+            state.particles.forEach(p => {
+                canvasCtx.globalAlpha = p.life;
+                canvasCtx.fillStyle = p.color;
+                canvasCtx.beginPath();
+                canvasCtx.arc(p.x, p.y, 4, 0, 2 * Math.PI);
+                canvasCtx.fill();
+                canvasCtx.globalAlpha = 1.0;
+            });
+        }
+
+        // --- MediaPipe Integration ---
+
+        function onResults(results) {
+            // 1. Prepare Canvas
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            
+            // 2. Draw Video (Mirrored)
+            // We translate to the right and scale x by -1 to flip horizontally
+            canvasCtx.translate(canvasElement.width, 0);
+            canvasCtx.scale(-1, 1);
+            canvasCtx.drawImage(
+                results.image, 0, 0, canvasElement.width, canvasElement.height
+            );
+            canvasCtx.restore();
+
+            // 3. Process Hands
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Index Finger Tip is index 8
+                const indexFinger = landmarks[8];
+                
+                // Convert normalized coordinates [0, 1] to canvas coordinates
+                // IMPORTANT: Because we mirrored the video visually, we need to flip the X logic
+                // If I move my hand physically right, the camera sees it moving left (x decreases).
+                // But on the mirrored screen, it looks like it moves right.
+                // We want the snake to follow the visual representation.
+                const targetX = (1 - indexFinger.x) * canvasElement.width;
+                const targetY = indexFinger.y * canvasElement.height;
+
+                state.fingerPos = { x: targetX, y: targetY };
+            }
+
+            // 4. Update Game Loop
+            updateSnake();
+            updateParticles();
+            drawGame();
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        // --- Initialization ---
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+
+        // Initialize App
+        window.onload = () => {
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
+
+            // Hide loader when MediaPipe might be ready (Camera starts)
+            // Note: MediaPipe loads asynchronously, so we show the start button immediately 
+            // but the camera initialization triggers the actual 'ready' feel.
+            loader.style.display = 'none';
+            statusText.innerText = "Ready to Play!";
+            startBtn.classList.remove('hidden');
+            
+            startBtn.addEventListener('click', () => {
+                loadingScreen.style.opacity = '0';
+                setTimeout(() => {
+                    loadingScreen.style.display = 'none';
+                    state.isPlaying = true;
+                    spawnApple();
+                    // Initialize head at center to prevent jumping
+                    state.headPos = { x: state.videoWidth / 2, y: state.videoHeight / 2 };
+                    state.fingerPos = { x: state.videoWidth / 2, y: state.videoHeight / 2 };
+                    
+                    camera.start();
+                }, 500);
+            });
+        };
+
+    </script>
+</body>
+</html>

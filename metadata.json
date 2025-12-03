@@ -1,0 +1,7 @@
+{
+  "name": "Gesture Snake",
+  "description": "A snake game controlled by your index finger using MediaPipe hand tracking.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
